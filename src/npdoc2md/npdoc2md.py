@@ -10,6 +10,10 @@ This module defines the main functionality for the npdoc2md package, which inclu
 import importlib
 import inspect
 import logging
+import os
+import re
+import sys
+from functools import cached_property
 from pathlib import Path
 from types import ModuleType
 from typing import Protocol, TypeVar, runtime_checkable
@@ -29,6 +33,7 @@ from docstring_parser.common import DocstringExample
 
 from .utils import (
     get_cls_and_func_defined_in_module,
+    get_import_root,
     get_target_output_file_path,
     sanitize_signature,
 )
@@ -42,11 +47,43 @@ class DocToMarkdownElementProtocol(Protocol):
     docstring: Docstring
     signature: str | None
     level: int
+    anchor: str
 
 
 TableItem = DocstringMeta | DocToMarkdownElementProtocol
 
 TableItemT = TypeVar("TableItemT", bound=TableItem)
+
+_SINGULAR_NAMES = {"Classes": "Class"}
+
+
+def _to_table_cell(value: object) -> str:
+    """Make a value safe to use as a single markdown table cell."""
+    text = " ".join(str(value).strip().splitlines())
+    return re.sub(r"(?<!\\)\|", r"\\|", text)
+
+
+def _snippet_to_table_cell(snippet: str | None) -> str:
+    """Format a possibly multi-line code snippet as a single markdown table cell."""
+    if not snippet:
+        return "N/A"
+
+    # A code span must be delimited by more backticks than it contains.
+    longest_run = max((len(run) for run in re.findall("`+", snippet)), default=0)
+    fence = "`" * (longest_run + 1)
+    padding = " " if longest_run else ""
+    return "<br>".join(
+        f"{fence}{padding}{line}{padding}{fence}".replace("|", r"\|")
+        for line in snippet.splitlines()
+        if line.strip()
+    )
+
+
+def _is_attribute(param: DocstringParam) -> bool:
+    """Check whether a parameter was documented in an Attributes section."""
+    # docstring_parser 1.0 replaced the `args` list with a `key` string
+    key = param.key if hasattr(param, "key") else param.args[0]
+    return key == "attribute"
 
 
 def docstring_metas_to_md_table(name: str, level: int, meta: list[TableItemT]) -> str:
@@ -76,11 +113,12 @@ def docstring_metas_to_md_table(name: str, level: int, meta: list[TableItemT]) -
         raise ValueError("All items in meta list must be of the same type")
 
     logger.debug(f"Generating markdown table listing {len(meta)} {name}")
+    singular_name = _SINGULAR_NAMES.get(name, name[:-1])
 
     # ruff: disable[E501]
     header = ""
     if meta_type == DocstringParam:
-        header = f"{'#' * level} {name}\n{' | '.join([name[:-1], 'Type', 'Optional', 'Default', 'Description'])}\n{' | '.join(['---'] * 5)}\n"
+        header = f"{'#' * level} {name}\n{' | '.join([singular_name, 'Type', 'Optional', 'Default', 'Description'])}\n{' | '.join(['---'] * 5)}\n"
     elif meta_type == DocstringReturns:
         header = f"{'#' * level} {name}\n{' | '.join(['Type', 'Variable Name', 'Is Generator', 'Description'])}\n{' | '.join(['---'] * 4)}\n"
     elif meta_type == DocstringRaises:
@@ -91,7 +129,7 @@ def docstring_metas_to_md_table(name: str, level: int, meta: list[TableItemT]) -
         header = f"{'#' * level} {name}\n{' | '.join(['Snippet', 'Description'])}\n{' | '.join(['---'] * 2)}\n"
     # Cannot use issubclass w/ DocstringElementProtocol since it's a protocol w/ non-method members
     elif isinstance(meta[0], DocToMarkdownElementProtocol):
-        header = f"{'#' * level} {name}\n{' | '.join([name[:-1], 'Description'])}\n{' | '.join(['---'] * 2)}\n"
+        header = f"{'#' * level} {name}\n{' | '.join([singular_name, 'Description'])}\n{' | '.join(['---'] * 2)}\n"
 
     table = header
     for item in meta:
@@ -105,22 +143,20 @@ def docstring_metas_to_md_table(name: str, level: int, meta: list[TableItemT]) -
                 else "N/A"
             )
 
-        description = description.replace(
-            "\n", " "
-        )  # Replace newlines in description w/ spaces
+        description = _to_table_cell(description)
 
         if isinstance(item, DocstringParam):
-            table += f"{item.arg_name} | {item.type_name} | {item.is_optional} | {item.default if item.is_optional else 'N/A'} | {description}\n"
+            table += f"{_to_table_cell(item.arg_name)} | {_to_table_cell(item.type_name)} | {item.is_optional} | {_to_table_cell(item.default) if item.is_optional else 'N/A'} | {description}\n"
         elif isinstance(item, DocstringReturns):
-            table += f"{item.type_name} | {item.return_name if item.return_name is not None else 'N/A'} | {item.is_generator} | {description}\n"
+            table += f"{_to_table_cell(item.type_name)} | {item.return_name if item.return_name is not None else 'N/A'} | {item.is_generator} | {description}\n"
         elif isinstance(item, DocstringRaises):
-            table += f"{item.type_name} | {description}\n"
+            table += f"{_to_table_cell(item.type_name)} | {description}\n"
         elif isinstance(item, DocstringDeprecated):
             table += f"{item.version} | {description}\n"
         elif isinstance(item, DocstringExample):
-            table += f"{item.snippet} | {description}\n"
+            table += f"{_snippet_to_table_cell(item.snippet)} | {description}\n"
         elif isinstance(item, DocToMarkdownElementProtocol):
-            table += f"[{item.name}](#{item.name}) | {description}\n"
+            table += f"[{item.name}](#{item.anchor}) | {description}\n"
 
     # ruff: enable[E501]
 
@@ -141,6 +177,8 @@ class DocToMarkdownElement(DocToMarkdownElementProtocol):
     level : int
         Heading level for the element in the markdown documentation.
         For example, 1 for module, 2 for class, 3 for method.
+    anchor : str
+        Target for links to the element. Defaults to the element name.
 
     """
 
@@ -150,9 +188,15 @@ class DocToMarkdownElement(DocToMarkdownElementProtocol):
         None  # Signature is optional since modules may not have a signature
     )
     level: int
+    anchor: str
 
     def __init__(
-        self, name: str, docstring: Docstring, level: int, signature: str | None = None
+        self,
+        name: str,
+        docstring: Docstring,
+        level: int,
+        signature: str | None = None,
+        anchor: str | None = None,
     ):
         """Initialize the element with its name, docstring, signature, and heading.
 
@@ -167,11 +211,14 @@ class DocToMarkdownElement(DocToMarkdownElementProtocol):
         level : int
             Heading level for the element in the markdown documentation.
             For example, 1 for module, 2 for class, 3 for method.
+        anchor : str, optional
+            Target for links to the element, if it differs from the name.
         """
         self.name = name
         self.signature = signature
         self.docstring = docstring
         self.level = level
+        self.anchor = anchor if anchor is not None else name
 
     def __repr__(self) -> str:
         """String representation of the element in markdown format.
@@ -182,7 +229,8 @@ class DocToMarkdownElement(DocToMarkdownElementProtocol):
             Markdown representation of the element.
         """
 
-        repr = f"{'#' * self.level} {self.name}\n"
+        repr = f'<a id="{self.anchor}"></a>\n\n' if self.anchor != self.name else ""
+        repr += f"{'#' * self.level} {self.name}\n"
         repr += (
             f"```Python\n{self.signature}\n```\n" if self.signature is not None else ""
         )
@@ -192,23 +240,21 @@ class DocToMarkdownElement(DocToMarkdownElementProtocol):
             else ""
         )
 
-        # Class docstrings will include attributes instead of parameters.
-        param_header = (
-            "Parameters" if not isinstance(self, ClassElement) else "Attributes"
-        )
         sections: list[str] = []
-        if len(self.docstring.params) > 0:
-            sections.append(
-                docstring_metas_to_md_table(
-                    param_header, self.level + 1, self.docstring.params
+        all_params = [m for m in self.docstring.meta if isinstance(m, DocstringParam)]
+        attributes = [p for p in all_params if _is_attribute(p)]
+        params = [p for p in all_params if not _is_attribute(p)]
+        for header, items in (("Parameters", params), ("Attributes", attributes)):
+            if items:
+                sections.append(
+                    docstring_metas_to_md_table(header, self.level + 1, items)
                 )
-            )
 
-        if self.docstring.returns is not None:
+        # Includes yielded values, which are distinguished by their own column
+        returns = [m for m in self.docstring.meta if isinstance(m, DocstringReturns)]
+        if returns:
             sections.append(
-                docstring_metas_to_md_table(
-                    "Returns", self.level + 1, [self.docstring.returns]
-                )
+                docstring_metas_to_md_table("Returns", self.level + 1, returns)
             )
 
         if len(self.docstring.raises) > 0:
@@ -252,6 +298,25 @@ class FunctionElement(DocToMarkdownElement):
     """Class for representing function docstrings."""
 
     ...
+
+
+def _get_method_signature(name: str, member: object) -> str | None:
+    """Get the signature of a class member, or None if it is not a method/property."""
+    decorator = ""
+    func = member
+    if isinstance(member, (staticmethod, classmethod)):
+        decorator = f"@{type(member).__name__}\n"
+        func = member.__func__
+    elif isinstance(member, property):
+        decorator = "@property\n"
+        func = member.fget
+    elif isinstance(member, cached_property):
+        decorator = "@cached_property\n"
+        func = member.func
+
+    if not inspect.isfunction(func):
+        return None
+    return f"{decorator}def {name}{sanitize_signature(str(inspect.signature(func)))}"
 
 
 class ClassElement(DocToMarkdownElement):
@@ -304,9 +369,9 @@ class ClassElement(DocToMarkdownElement):
         )
 
         target_methods = {
-            method_name: method
+            method_name: signature
             for method_name, method in cls.__dict__.items()
-            if (inspect.isfunction(method) or inspect.ismethod(method))
+            if (signature := _get_method_signature(method_name, method)) is not None
             and (
                 include_private
                 or not method_name.startswith("_")
@@ -316,7 +381,7 @@ class ClassElement(DocToMarkdownElement):
         self.methods = [
             FunctionElement(
                 name=method_name,
-                signature=f"def {method_name}{sanitize_signature(str(inspect.signature(method)))}",  # noqa: E501
+                signature=signature,
                 docstring=parse(
                     getattr(cls, method_name).__doc__
                     if getattr(cls, method_name).__doc__ is not None
@@ -324,8 +389,9 @@ class ClassElement(DocToMarkdownElement):
                     style=Style.NUMPYDOC,
                 ),
                 level=3,
+                anchor=f"{cls.__name__}.{method_name}",
             )
-            for method_name, method in target_methods.items()
+            for method_name, signature in target_methods.items()
         ]
 
 
@@ -383,7 +449,10 @@ class ModuleElement(DocToMarkdownElement):
                 include_private=include_private,
                 private_whitelist=private_whitelist,
             )
-            for cls in all_classes.values()
+            for cls_name, cls in all_classes.items()
+            if not cls_name.startswith("_")
+            or include_private
+            or (private_whitelist and cls_name in private_whitelist)
         ]
 
         self.functions = [
@@ -449,6 +518,35 @@ def get_target_python_files(
         return all_src_files
 
 
+def _import_source_file(src_file: Path, input_path: Path) -> ModuleType:
+    """Import a source file, even if the package it belongs to is not installed."""
+    import_root = get_import_root(src_file, input_path)
+    parts = list(src_file.relative_to(import_root).with_suffix("").parts)
+    if parts[-1] == "__init__":
+        parts.pop()
+    module_name = ".".join(parts)
+    logger.info(f"Processing file {src_file} as module {module_name}")
+
+    # Appended rather than prepended, so that installed packages (which may include
+    # generated or compiled modules missing from the source tree) take precedence.
+    original_sys_path = sys.path.copy()
+    sys.path.append(str(import_root))
+    try:
+        importlib.invalidate_caches()
+        logger.debug(f"Importing module {module_name} from file {src_file}...")
+        module = importlib.import_module(module_name)
+    finally:
+        sys.path[:] = original_sys_path
+    logger.debug(f"Successfully imported module {module_name}")
+
+    module_file = getattr(module, "__file__", None)
+    if module_file is None or not src_file.samefile(module_file):
+        logger.warning(
+            f"Module {module_name} was imported from {module_file}, not {src_file}"
+        )
+    return module
+
+
 def npdoc2md(
     input_path: Path,
     output_path: Path,
@@ -478,22 +576,15 @@ def npdoc2md(
         A dictionary mapping output file paths to their generated markdown content
     """
 
+    # Relative paths such as "." do not include the name of the package directory
+    input_path = Path(os.path.abspath(input_path))
+
     logger.info(f"Searching for Python files in {input_path}...")
     src_files = get_target_python_files(input_path, include_private, private_whitelist)
     output_files: dict[Path, str] = {}
 
     for src_file in src_files:
-        # Import the module to access its docstrings
-        package_dir = input_path if input_path.is_dir() else input_path.parent
-        rel_parts = src_file.relative_to(package_dir).with_suffix("").parts
-        parts = [package_dir.stem, *rel_parts]
-        if parts[-1] == "__init__":
-            parts.pop()
-        module_name = ".".join(parts)
-        logger.info(f"Processing file {src_file} as module {module_name}")
-        logger.debug(f"Importing module {module_name} from file {src_file}...")
-        module = importlib.import_module(module_name)
-        logger.debug(f"Successfully imported module {module_name}")
+        module = _import_source_file(src_file, input_path)
 
         output_file_path = get_target_output_file_path(
             src_file, input_path, output_path

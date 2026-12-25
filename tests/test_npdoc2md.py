@@ -1,3 +1,5 @@
+from functools import cached_property
+
 import pytest
 from docstring_parser import Docstring, Style, parse
 from docstring_parser.common import (
@@ -14,6 +16,7 @@ from npdoc2md.npdoc2md import (
     DocToMarkdownElement,
     docstring_metas_to_md_table,
     get_target_python_files,
+    npdoc2md,
 )
 
 
@@ -147,7 +150,7 @@ def test_docstring_metas_to_md_table_example_meta():
     expected = """## Examples
 Snippet | Description
 --- | ---
-This is an example snippet | Example code snippet
+`This is an example snippet` | Example code snippet
 """
     assert result == expected
 
@@ -232,16 +235,19 @@ name | str | False | N/A | Name of the element (ex: function name, class name)
 docstring | Docstring | False | N/A | Parsed docstring object for the element
 signature | str | False | N/A | Signature of the element (ex: function signature)
 level | int | False | N/A | Heading level for the element in the markdown documentation. For example, 1 for module, 2 for class, 3 for method.
+anchor | str | False | N/A | Target for links to the element. Defaults to the element name.
 
 ### Methods
 Method | Description
 --- | ---
-[__init__](#__init__) | Initialize the element with its name, docstring, signature, and heading.
-[__repr__](#__repr__) | String representation of the element in markdown format.
+[__init__](#DocToMarkdownElement.__init__) | Initialize the element with its name, docstring, signature, and heading.
+[__repr__](#DocToMarkdownElement.__repr__) | String representation of the element in markdown format.
+
+<a id="DocToMarkdownElement.__init__"></a>
 
 ### __init__
 ```Python
-def __init__(self, name: str, docstring: docstring_parser.common.Docstring, level: int, signature: str | None = None)
+def __init__(self, name: str, docstring: docstring_parser.common.Docstring, level: int, signature: str | None = None, anchor: str | None = None)
 ```
 Initialize the element with its name, docstring, signature, and heading.
 
@@ -252,6 +258,9 @@ name | str | False | N/A | Name of the element (ex: function name, class name)
 signature | str | True | None | Signature of the element (ex: function signature)
 docstring | Docstring | False | N/A | Parsed docstring object for the element
 level | int | False | N/A | Heading level for the element in the markdown documentation. For example, 1 for module, 2 for class, 3 for method.
+anchor | str | True | None | Target for links to the element, if it differs from the name.
+
+<a id="DocToMarkdownElement.__repr__"></a>
 
 ### __repr__
 ```Python
@@ -298,3 +307,107 @@ def test_docstring_element_repr_separates_section_headings():
     for heading in ("### Parameters", "### Returns", "### Raises"):
         idx = lines.index(heading)
         assert lines[idx - 1] == "", f"{heading} is not preceded by a blank line"
+
+
+def test_table_cells_escape_pipes_and_newlines():
+    docstring = parse(
+        """Do something.
+
+        Parameters
+        ----------
+        x : int | None
+            Either a | b
+            or c.
+
+        Examples
+        --------
+        >>> x = 1 | 2
+        """,
+        style=Style.NUMPYDOC,
+    )
+    docstring.examples[0].snippet = ">>> x = 1 | 2\n>>> print(x)"
+    lines = repr(DocToMarkdownElement("func", docstring, level=2)).splitlines()
+
+    assert r"x | int \| None | False | N/A | Either a \| b or c." in lines
+    snippet_row = lines[lines.index("### Examples") + 3]
+    assert snippet_row.startswith(r"`>>> x = 1 \| 2`<br>`>>> print(x)`")
+
+
+def test_all_return_values_are_documented():
+    docstring = parse(
+        """Do something.
+
+        Returns
+        -------
+        a : int
+            First.
+        b : str
+            Second.
+        """,
+        style=Style.NUMPYDOC,
+    )
+    result = repr(DocToMarkdownElement("func", docstring, level=2))
+    assert "int | a | False | First.\nstr | b | False | Second.\n" in result
+
+
+def test_class_members_and_sections():
+    class Example:
+        """An example.
+
+        Parameters
+        ----------
+        p : int
+            Constructor parameter.
+
+        Attributes
+        ----------
+        q : int
+            Attribute.
+        """
+
+        @staticmethod
+        def static(x: int) -> int:
+            return x
+
+        @classmethod
+        def create(cls) -> None: ...
+
+        @property
+        def prop(self) -> int:
+            """A property."""
+            return 1
+
+        @cached_property
+        def cached(self) -> int:
+            """A cached property."""
+            return 1
+
+    result = repr(ClassElement(Example))
+    assert "@staticmethod\ndef static(x: int) -> int\n" in result
+    assert "@classmethod\ndef create(cls) -> None\n" in result
+    assert "@property\ndef prop(self) -> int\n```\nA property.\n" in result
+    assert (
+        "@cached_property\ndef cached(self) -> int\n```\nA cached property." in result
+    )
+
+    parameters, attributes = result.split("### Attributes\n")
+    assert "### Parameters\nParameter |" in parameters
+    assert "p | int" in parameters
+    assert attributes.startswith("Attribute |")
+    assert "q | int" in attributes
+
+
+@pytest.mark.parametrize(
+    "include_private, private_whitelist, expected",
+    [(False, None, False), (True, None, True), (False, ["_Hidden"], True)],
+)
+def test_private_classes(tmp_path, include_private, private_whitelist, expected):
+    package = tmp_path / f"private_pkg_{include_private}_{expected}"
+    package.mkdir()
+    source = package / "mod.py"
+    source.write_text("class Public: ...\n\n\nclass _Hidden: ...\n")
+
+    (result,) = npdoc2md(source, tmp_path, include_private, private_whitelist).values()
+    assert "Class | Description" in result
+    assert "## Public" in result
+    assert ("## _Hidden" in result) == expected

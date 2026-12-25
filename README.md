@@ -38,6 +38,7 @@ options:
   --include-private     Include private members (those starting with an underscore)
   --private-whitelist PRIVATE_WHITELIST [PRIVATE_WHITELIST ...]
                         List of private member names to include even without --include-private.
+                        Must come after the input and output paths.
 ```
 
 ### Basic example
@@ -69,7 +70,7 @@ npdoc2md --include-private src/mypackage/ docs/
 Or whitelist specific private names:
 
 ```bash
-npdoc2md --private-whitelist __init__ _my_helper src/mypackage/ docs/
+npdoc2md src/mypackage/ docs/ --private-whitelist __init__ _my_helper
 ```
 
 ### Programmatic usage
@@ -82,6 +83,7 @@ from npdoc2md import npdoc2md
 
 results = npdoc2md(Path("src/mypackage"), Path("docs/"))
 for output_file, markdown_text in results.items():
+    output_file.parent.mkdir(parents=True, exist_ok=True)
     output_file.write_text(markdown_text)
 ```
 
