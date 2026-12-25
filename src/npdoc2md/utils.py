@@ -185,12 +185,43 @@ def get_target_output_file_path(
     )
 
     if relative_path.name == "__init__.py":
-        relative_path = relative_path.with_name(input_file.parent.name)
+        # Package docs are named after the package, unless a module already uses it
+        package_name = input_file.parent.name
+        if not input_file.with_name(f"{package_name}.py").exists():
+            relative_path = relative_path.with_name(package_name)
 
     # Build the output file path by joining the output base path with the rel path
     output_file = output_base_path / relative_path.with_suffix(".md")
 
     return output_file
+
+
+def get_import_root(src_file: Path, input_path: Path) -> Path:
+    """Get the directory that a source file's module name is relative to.
+
+    Parameters
+    ----------
+    src_file : Path
+        The absolute path to the Python source file.
+    input_path : Path
+        The absolute path to the input file or directory that contains the file.
+
+    Returns
+    -------
+    Path
+        The parent of the outermost package containing the file. If the file is not
+        in a package, the input directory itself is treated as a namespace package.
+    """
+    input_dir = input_path if input_path.is_dir() else input_path.parent
+
+    package_dir = input_dir
+    for directory in src_file.parents:
+        if (directory / "__init__.py").is_file():
+            package_dir = directory
+        elif not directory.is_relative_to(input_dir):
+            break
+
+    return package_dir.parent
 
 
 def get_cls_and_func_defined_in_module(

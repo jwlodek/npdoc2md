@@ -34,7 +34,8 @@ def main() -> None:
         type=str,
         nargs="+",
         default=["__init__"],
-        help="List of private member names to include even without --include-private.",
+        help="List of private member names to include even without --include-private. "
+        "Must come after the input and output paths.",
     )
     parser.add_argument(
         "input_path",
@@ -76,6 +77,7 @@ def main() -> None:
         include_private=args.include_private,
         private_whitelist=args.private_whitelist,
     ).items():
+        output_file.parent.mkdir(parents=True, exist_ok=True)
         with open(output_file, "w", encoding="utf-8") as f:
             logger.info(f"Writing {output_file}...")
             f.write(text)

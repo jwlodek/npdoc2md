@@ -6,6 +6,7 @@ Function | Description
 --- | ---
 [create_output_directory](#create_output_directory) | Create the output directory if it does not exist.
 [get_cls_and_func_defined_in_module](#get_cls_and_func_defined_in_module) | Get the sets of class and function names defined in a module.
+[get_import_root](#get_import_root) | Get the directory that a source file's module name is relative to.
 [get_target_output_file_path](#get_target_output_file_path) | Get the output file path for a given input file, preserving directory structure.
 [sanitize_signature](#sanitize_signature) | Sanitize a signature by replacing invalid types with their correct names.
 [validate_paths](#validate_paths) | Validate the input and output paths.
@@ -41,6 +42,23 @@ module | ModuleType | False | N/A | The module to inspect.
 Type | Variable Name | Is Generator | Description
 --- | --- | --- | ---
 tuple[dict[str, type], dict[str, FunctionType]] | N/A | False | A tuple containing two dictionaries: the first maps class names to class objects, and the second maps function names to function objects, for all classes and functions defined in the given module.
+
+## get_import_root
+```Python
+def get_import_root(src_file: pathlib.Path, input_path: pathlib.Path) -> pathlib.Path
+```
+Get the directory that a source file's module name is relative to.
+
+### Parameters
+Parameter | Type | Optional | Default | Description
+--- | --- | --- | --- | ---
+src_file | Path | False | N/A | The absolute path to the Python source file.
+input_path | Path | False | N/A | The absolute path to the input file or directory that contains the file.
+
+### Returns
+Type | Variable Name | Is Generator | Description
+--- | --- | --- | ---
+Path | N/A | False | The parent of the outermost package containing the file. If the file is not in a package, the input directory itself is treated as a namespace package.
 
 ## get_target_output_file_path
 ```Python

@@ -118,3 +118,52 @@ def test_log_levels_in_color(monkeypatch: MonkeyPatch, tmp_path: Path):
     assert (
         f"{COLOR_MAP[logging.WARNING]}WARNING" in output
     )  # WARNING should be bright yellow
+
+
+@pytest.mark.parametrize(
+    "input_path, cwd, expected",
+    [
+        (
+            "clipkg",
+            ".",
+            {
+                "__init__.md": "# clipkg\n",
+                "clipkg.md": "# clipkg.clipkg\n",
+                "sub/sub.md": "# clipkg.sub\n",
+                "sub/deep.md": "# clipkg.sub.deep\n",
+            },
+        ),
+        (
+            ".",
+            "clipkg/sub",
+            {"sub.md": "# clipkg.sub\n", "deep.md": "# clipkg.sub.deep"},
+        ),
+        ("clipkg/sub/deep.py", ".", {"deep.md": "# clipkg.sub.deep\n"}),
+    ],
+)
+def test_uninstalled_package(
+    tmp_path: Path, input_path: str, cwd: str, expected: dict[str, str]
+):
+    sub = tmp_path / "clipkg" / "sub"
+    sub.mkdir(parents=True)
+    (tmp_path / "clipkg" / "__init__.py").touch()
+    (tmp_path / "clipkg" / "clipkg.py").touch()
+    (sub / "__init__.py").touch()
+    (sub / "deep.py").write_text("from .. import clipkg\n")
+    output_dir = tmp_path / "out"
+
+    result = subprocess.run(
+        ["npdoc2md", input_path, str(output_dir)],
+        cwd=tmp_path / cwd,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+    generated = {
+        path.relative_to(output_dir).as_posix(): path.read_text()
+        for path in output_dir.rglob("*.md")
+    }
+    assert generated.keys() == expected.keys()
+    for name, heading in expected.items():
+        assert generated[name].startswith(heading)
